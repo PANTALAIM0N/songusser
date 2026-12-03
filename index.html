@@ -91,7 +91,16 @@
 <script>
 /* ---------- basics ---------- */
 const PREFIX = 'songusser-v1-';
+const VERSION = '7';
 const MAX_PLAYERS = 16;
+let hostReachable = false, hostStarted = false;
+const PEER_OPTS = { debug: 0, config: { iceServers: [
+  { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' }
+] } };
+const JOIN_TRIES = 4, JOIN_WAIT = 12000;
+let joinSeq = 0;
 const PTS_CORRECT = 2;   // guesser gets this for a right guess
 const PTS_FOOLED = 1;    // song owner gets this per person fooled
 const $ = s => document.querySelector(s);
@@ -113,7 +122,7 @@ let lastKey = null, playerKey = null;
 let drafts = store.get('drafts', []);   // my songs before submitting
 let wakeLock = null;
 
-function toast(msg){ const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), 2600); }
+function toast(msg, ms = 2600){ const t = $('#toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toast._t); toast._t = setTimeout(() => t.classList.remove('show'), ms); }
 function banner(html){ $('#banner').innerHTML = html ? `<div>${html}</div>` : ''; }
 function shuffle(a){ for (let i = a.length - 1; i > 0; i--){ const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; }
 
@@ -189,8 +198,11 @@ function hostGame(){
   const L = 'ABCDEFGHJKMNPQRSTUVWXYZ';
   code = Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join('');
   renderConnecting('Creating game…');
-  peer = new Peer(PREFIX + code);
+  peer = new Peer(PREFIX + code, PEER_OPTS);
   peer.on('open', () => {
+    hostReachable = true;
+    if (hostStarted) return hBroadcast();
+    hostStarted = true;
     hMsg(me.pid, { t: 'join', pid: me.pid, name: me.name }, null);
     window.addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = ''; });
   });
@@ -198,7 +210,7 @@ function hostGame(){
     c.on('data', d => hMsg(d && d.t === 'join' ? d.pid : c._pid, d, c));
     c.on('close', () => { const p = H.players.get(c._pid); if (p && p.conn === c){ p.online = false; hBroadcast(); } });
   });
-  peer.on('disconnected', () => { try { peer.reconnect(); } catch {} });
+  peer.on('disconnected', () => { hostReachable = false; if (view) render(); setTimeout(() => { try { if (peer && peer.disconnected && !peer.destroyed) peer.reconnect(); } catch {} }, 500); });
   peer.on('error', e => {
     if (e.type === 'unavailable-id'){ peer.destroy(); hostGame(); return; }
     if (!view){ toast("Couldn't create game. Check your connection"); role = null; renderHome(); }
@@ -318,335 +330,33 @@ function hBroadcast(){
 }
 
 /* ---------- GUEST ---------- */
-function joinGame(c){
+function joinGame(c, attempt = 1){
   role = 'guest'; code = c;
-  renderConnecting('Joining ' + code + '…');
+  const my = ++joinSeq;
+  const live = () => my === joinSeq;
+  let stage = 'server';            // server -> host -> joined
+  renderConnecting(attempt === 1 ? `Joining ${code}…` : `Still trying to reach ${code}… (try ${attempt} of ${JOIN_TRIES})`,
+    attempt === 1 ? '' : "Make sure the host's phone has the game open on screen, not in the background.");
   if (peer) try { peer.destroy(); } catch {}
-  peer = new Peer();
-  const timeout = setTimeout(() => { if (!view){ toast("Couldn't connect. Check the code"); leave(); } }, 15000);
+  peer = new Peer(PEER_OPTS);
+  const retryOrFail = (why) => {
+    if (!live() || view) return;
+    clearTimeout(timer);
+    if (attempt < JOIN_TRIES) { setTimeout(() => { if (live()) joinGame(c, attempt + 1); }, 1500); return; }
+    joinSeq++;
+    const msg = why === 'nogame' ? `No game with code ${code}. Check the code, and make sure the host's game screen is open.`
+      : stage === 'server' ? "Couldn't reach the game server. Check your internet, or try mobile data."
+      : "Found the game but couldn't connect to the host's phone. Try switching to mobile data (or Wi-Fi) on either phone.";
+    leave(); toast(msg, 8000);
+  };
+  const timer = setTimeout(() => retryOrFail('timeout'), JOIN_WAIT);
   peer.on('open', () => {
+    if (!live()) return;
+    stage = 'host';
     conn = peer.connect(PREFIX + code, { reliable: true });
-    conn.on('open', () => { banner(''); conn.send({ t: 'join', pid: me.pid, name: me.name }); });
+    conn.on('open', () => { if (!live()) return; stage = 'joined'; banner(''); conn.send({ t: 'join', pid: me.pid, name: me.name }); });
     conn.on('data', d => {
-      if (!d) return;
-      if (d.t === 'state'){ clearTimeout(timeout); view = d.s; render(); }
-      else if (d.t === 'err'){ toast(d.m); leave(); }
-      else if (d.t === 'kicked'){ toast('The host removed you from the game'); leave(); }
-    });
-    conn.on('close', () => { if (role === 'guest' && view) banner(`Lost connection to the host. <button class="small pink" data-act="rejoin">Rejoin</button>`); });
-  });
-  peer.on('error', e => {
-    if (e.type === 'peer-unavailable'){ clearTimeout(timeout); toast('No game with code ' + code); if (!view) leave(); else banner(`Host is gone. <button class="small pink" data-act="rejoin">Retry</button>`); }
-    else if (!view){ clearTimeout(timeout); toast('Connection problem: ' + e.type); leave(); }
-  });
-}
-function leave(){
-  try { peer && peer.destroy(); } catch {}
-  peer = conn = null; role = null; view = null; lastKey = null; banner(''); updatePlayer(); renderHome();
-}
-function act(d){
-  if (role === 'host') hMsg(me.pid, d, null);
-  else if (conn && conn.open) conn.send(d);
-  else toast('Not connected');
-}
-
-async function keepAwake(){ try { wakeLock = await navigator.wakeLock.request('screen'); } catch {} }
-document.addEventListener('visibilitychange', () => { if (role === 'host' && document.visibilityState === 'visible' && H.phase !== 'lobby') keepAwake(); });
-
-/* ---------- RENDER ---------- */
-const nameOf = pid => (view.players.find(p => p.pid === pid) || {}).name || '?';
-const isHost = () => role === 'host';
-const playsHere = () => !!view && (isHost() || view.playOn === 'all');
-const BRAND = '<div class="brand"><div class="ico">♪</div><h1>Songusser</h1></div>';
-const COLORS = ['#1ed760','#ff6437','#509bf5','#f573a0','#ffc864','#af2896','#4ed2c7','#e8115b','#b49bc8','#27856a','#e1118c','#8d67ab'];
-function av(pid, name){ let h = 0; for (const ch of pid) h = (h * 31 + ch.charCodeAt(0)) >>> 0; return `<span class="av" style="background:${COLORS[h % COLORS.length]}">${esc((name || '?').trim().charAt(0).toUpperCase())}</span>`; }
-
-function renderConnecting(msg){ lastKey = 'connecting'; $('#app').innerHTML = `${BRAND}<p class="sub">${esc(msg)}</p>`; }
-
-function renderHome(){
-  lastKey = 'home';
-  const pre = (new URLSearchParams(location.search).get('code') || '').toUpperCase().slice(0, 4);
-  $('#app').innerHTML = `
-    ${BRAND}
-    <p class="sub">Everyone adds songs. The host plays them in random order. Guess who picked each one.</p>
-    <label for="name">Your name</label>
-    <input id="name" maxlength="20" autocomplete="nickname" value="${esc(me.name)}" placeholder="e.g. Noa">
-    <div class="stack" style="margin-top:16px">
-      ${pre ? '' : '<button class="primary" data-act="host">Host a game</button><div class="or">or join one</div>'}
-      <input id="code" maxlength="4" placeholder="GAME CODE" value="${esc(pre)}" style="text-transform:uppercase;letter-spacing:4px;text-align:center;font-weight:700">
-      <button class="${pre ? 'primary' : 'pink'}" data-act="join">Join game</button>
-      ${pre ? '<button class="ghost" data-act="host">Host my own game instead</button>' : ''}
-    </div>
-    <details><summary>How it works</summary>
-      <p>1. The host creates a game and shares the code. Everyone joins on their own phone.<br>
-      2. Each person pastes song links from Spotify or Apple Music, then locks them in.<br>
-      3. The host's phone plays all the songs shuffled. Everyone guesses who picked each one.<br>
-      4. Right guess = <b>+${PTS_CORRECT}</b>. If people guess wrong on your song, you get <b>+${PTS_FOOLED}</b> for each one you fooled.</p>
-      <p>Tip: if the host is logged into Spotify in their browser, full songs play. Otherwise it's a 30-second preview.</p>
-    </details>`;
-}
-
-function screenKey(){
-  if (!view) return 'home';
-  return view.phase === 'lobby' ? 'lobby' : view.phase + view.round;
-}
-
-function render(){
-  updatePlayer();
-  const k = screenKey();
-  if (k === 'lobby'){
-    if (lastKey !== 'lobby'){ lastKey = 'lobby'; $('#app').innerHTML = lobbyShell(); }
-    return updateLobby();
-  }
-  lastKey = k;
-  if (view.phase === 'playing') $('#app').innerHTML = playView();
-  else if (view.phase === 'reveal') $('#app').innerHTML = revealView();
-  else if (view.phase === 'end') $('#app').innerHTML = endView();
-}
-
-function updatePlayer(){
-  const show = playsHere() && view.song && (view.phase === 'playing' || view.phase === 'reveal');
-  const k = show ? view.song.key + '#' + view.round : null;
-  if (k === playerKey) return;
-  playerKey = k;
-  const el = $('#player');
-  if (!show){ el.innerHTML = ''; return; }
-  const s = view.song;
-  el.innerHTML = s.kind === 'spotify'
-    ? `<iframe src="${esc(s.embed)}" height="152" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="eager"></iframe>`
-    : `<iframe src="${esc(s.embed)}" height="175" allow="autoplay *; encrypted-media *; fullscreen *; clipboard-write"></iframe>`;
-}
-
-/* lobby */
-function lobbyShell(){
-  return `
-    <section class="codebox">
-      <div><div class="mute" style="font-size:13px">Game code</div><div class="code">${esc(view.code)}</div></div>
-      <button class="small pink" data-act="share">Invite</button>
-    </section>
-    <section>
-      <h2>Your songs <span id="cnt" class="mute"></span></h2>
-      <div id="addArea">
-        <p class="hint">Search for a song, or paste a Spotify / Apple Music link.</p>
-        <div class="row"><input id="link" type="search" enterkeyhint="search" autocomplete="off" placeholder="Search or paste a link"><button class="primary" data-act="add">Go</button></div>
-        <ul id="results"></ul>
-      </div>
-      <ul id="mysongs" style="margin-top:8px"></ul>
-      <div id="submitArea" style="margin-top:12px"></div>
-    </section>
-    <section><h2>Players</h2><ul id="plist"></ul></section>
-    <div id="hostCtl"></div>`;
-}
-
-function updateLobby(){
-  const self = view.players.find(p => p.pid === me.pid) || {};
-  const locked = !!self.submitted;
-  const n = view.songsPer;
-  $('#cnt').textContent = `${drafts.length}/${n}`;
-  $('#addArea').style.display = locked ? 'none' : '';
-  $('#mysongs').innerHTML = drafts.map((s, i) => `
-    <li><span class="num">${i + 1}</span>${artHtml(s)}
-      <span class="grow"><div class="ell" style="font-weight:600">${esc(s.title || 'Loading…')}</div><div class="mute" style="font-size:13px">${s.kind === 'spotify' ? 'Spotify' : 'Apple Music'}</div></span>
-      ${locked ? '' : `<button class="x" data-act="rm" data-i="${i}" aria-label="Remove">✕</button>`}</li>`).join('')
-    || '<li class="mute">No songs yet. Search for one above.</li>';
-  const extra = drafts.length - n;
-  $('#submitArea').innerHTML = locked
-    ? `<div class="row" style="align-items:center"><span class="grow good" style="flex:1">✓ Locked in</span><button class="small ghost" data-act="unlock">Edit</button></div>`
-    : extra > 0
-      ? `<p class="hint badc">The host changed it to ${n} songs. Remove ${extra}.</p>`
-      : `<button class="primary" data-act="submit" ${drafts.length === n ? '' : 'disabled'}>${drafts.length === n ? 'Lock in my songs' : `Add ${n - drafts.length} more`}</button>`;
-
-  $('#plist').innerHTML = view.players.map(p => `
-    <li>${av(p.pid, p.name)}<span class="grow ell" style="font-weight:600">${esc(p.name)}${p.pid === view.hostPid ? ' <span class="mute">(host)</span>' : ''}${p.pid === me.pid ? ' <span class="mute">(you)</span>' : ''}</span>
-      ${!p.online ? '<span class="tag off">offline</span>' : ''}
-      <span class="tag ${p.submitted ? 'ok' : ''}">${p.submitted ? 'ready' : `${p.count}/${n}`}</span>
-      ${isHost() && p.pid !== me.pid ? `<button class="x" data-act="kick" data-pid="${esc(p.pid)}" aria-label="Remove player">✕</button>` : ''}</li>`).join('');
-
-  const ready = view.players.filter(p => p.submitted).length;
-  $('#hostCtl').innerHTML = isHost()
-    ? `<section class="stack">
-        <label for="per" style="margin-top:0">Songs per player</label>
-        <select id="per">${[1,2,3,4,5,6,7,8,9,10].map(i => `<option ${i === n ? 'selected' : ''}>${i}</option>`).join('')}</select>
-        <label for="playon">Music plays on</label>
-        <select id="playon">
-          <option value="host" ${view.playOn !== 'all' ? 'selected' : ''}>Only my phone (use a speaker)</option>
-          <option value="all" ${view.playOn === 'all' ? 'selected' : ''}>Everyone's phone</option>
-        </select>
-        ${view.playOn === 'all' ? '<p class="hint" style="margin:0">Everyone taps play on their own phone, so it won\'t be perfectly in sync.</p>' : ''}
-        <button class="primary" data-act="start" ${ready >= 2 ? '' : 'disabled'}>Start game (${ready} ready)</button>
-        ${ready < view.players.length && ready >= 2 ? '<p class="hint center">Players who aren\'t ready can still guess. Their songs just won\'t play.</p>' : ''}
-      </section>`
-    : `<p class="center mute">🔊 Music plays on ${view.playOn === 'all' ? 'everyone\'s phone' : 'the host\'s phone'}<br>Waiting for the host to start…</p>`;
-}
-
-/* playing */
-function playView(){
-  const votedCount = view.voted.length;
-  const allIn = votedCount >= view.eligible && view.eligible > 0;
-  const others = view.players.filter(p => p.pid !== me.pid);
-  return `
-    <div class="roundinfo">Song ${view.round + 1} of ${view.total}</div>
-    ${playsHere() ? '<p class="hint center">Tap play on the player above ↑</p>'
-      : view.song ? `${artHtml(view.song, 'cover')}<p class="now">${esc(view.song.title)}</p><p class="hint center">🔊 Listen to the host's phone</p>` : ''}
-    ${view.mine
-      ? `<div class="card mine">🤫 This one's yours.<br><span class="mute" style="font-size:16px;font-weight:400">Keep a straight face.</span></div>`
-      : `<section><h2>Who picked this?</h2><div class="grid">
-          ${others.map(p => `<button class="${view.myVote === p.pid ? 'sel' : ''}" data-act="vote" data-pid="${esc(p.pid)}">${av(p.pid, p.name)}<span class="ell" style="max-width:100%">${esc(p.name)}</span></button>`).join('')}
-        </div>${view.myVote ? '<p class="hint center" style="margin:10px 0 0">You can change your guess until the reveal.</p>' : ''}</section>`}
-    <p class="center ${allIn ? 'good' : 'mute'}">${votedCount}/${view.eligible} guessed${allIn ? '. Everyone\'s in!' : ''}</p>
-    ${isHost() ? `<button class="${allIn ? 'primary' : 'ghost'}" data-act="reveal">Reveal</button>` : ''}`;
-}
-
-/* reveal */
-function revealView(){
-  const r = view.reveal;
-  const owners = r.owners.map(nameOf).map(esc).join(' &amp; ');
-  const myGain = r.gains[me.pid] || 0;
-  const rows = Object.entries(r.votes).map(([v, t]) => {
-    const ok = r.owners.includes(t);
-    return `<li>${av(v, nameOf(v))}<span class="grow ell">${esc(nameOf(v))} <span class="mute">guessed</span> ${esc(nameOf(t))}</span>
-      <span class="${ok ? 'good' : 'badc'}">${ok ? '✓ +' + PTS_CORRECT : '✗'}</span></li>`;
-  }).join('') || '<li class="mute">Nobody guessed</li>';
-  const last = view.round + 1 >= view.total;
-  return `
-    <div class="roundinfo">Song ${view.round + 1} of ${view.total}</div>
-    <div class="big">It was <b>${owners}</b>!</div>
-    ${!playsHere() ? artHtml(view.song, 'cover') : ''}<p class="now mute">${esc(view.song.title)}</p>
-    ${myGain ? `<p class="center good" style="font-size:20px;font-weight:800">+${myGain} for you</p>` : ''}
-    <section><ul>${rows}</ul>
-      ${r.fooled ? `<p class="hint" style="margin:10px 0 0">${owners} fooled ${r.fooled} ${r.fooled === 1 ? 'person' : 'people'}: +${r.fooled * PTS_FOOLED}</p>` : ''}
-    </section>
-    ${scoreboard(false)}
-    ${isHost() ? `<button class="primary" data-act="next">${last ? 'See final results' : 'Next song →'}</button>` : '<p class="center mute">Next song coming up…</p>'}`;
-}
-
-function scoreboard(final){
-  const sorted = [...view.players].sort((a, b) => b.score - a.score);
-  const medals = ['🥇', '🥈', '🥉'];
-  return `<section>${final ? '' : '<h2>Scores</h2>'}<ul>${sorted.map((p, i) => `
-    <li><span class="medal">${final && medals[i] ? medals[i] : (i + 1)}</span>
-      ${av(p.pid, p.name)}<span class="grow ell" style="font-weight:600">${esc(p.name)}${p.pid === me.pid ? ' <span class="mute">(you)</span>' : ''}</span>
-      <span class="score">${p.score}</span></li>`).join('')}</ul></section>`;
-}
-
-function endView(){
-  const top = [...view.players].sort((a, b) => b.score - a.score)[0];
-  return `
-    <h1 class="center" style="font-size:34px">🏆 ${esc(top ? top.name : '')} wins!</h1>
-    <p class="center mute">They know your music better than you think.</p>
-    ${scoreboard(true)}
-    ${isHost() ? '<button class="primary" data-act="again">Play again with new songs</button>' : '<p class="center mute">Waiting for the host…</p>'}`;
-}
-
-/* ---------- events ---------- */
-document.addEventListener('click', async e => {
-  const b = e.target.closest('[data-act]');
-  if (!b || b.disabled) return;
-  const a = b.dataset.act;
-
-  if (a === 'host' || a === 'join'){
-    const name = ($('#name').value || '').trim();
-    if (!name) { $('#name').focus(); return toast('Enter your name first'); }
-    me.name = store.name(name.slice(0, 20));
-    if (a === 'host') return hostGame();
-    const c = ($('#code').value || '').trim().toUpperCase();
-    if (!/^[A-Z]{4}$/.test(c)) return toast('Game codes are 4 letters');
-    return joinGame(c);
-  }
-  if (a === 'rejoin') return joinGame(code);
-  if (a === 'share'){
-    const url = location.origin + location.pathname + '?code=' + view.code;
-    if (navigator.share) { try { await navigator.share({ title: 'Songusser', text: `Join my game! Code: ${view.code}`, url }); } catch {} }
-    else { try { await navigator.clipboard.writeText(url); toast('Invite link copied'); } catch { toast(url); } }
-    return;
-  }
-  if (a === 'add') return goInput();
-  if (a === 'pick') return pickResult(+b.dataset.i);
-  if (a === 'rm'){ drafts.splice(+b.dataset.i, 1); saveDrafts(); return updateLobby(); }
-  if (a === 'submit'){
-    b.disabled = true; b.textContent = 'Locking in…';
-    await Promise.all(drafts.map(d => d._p || Promise.resolve()));
-    return act({ t: 'songs', songs: drafts.map(d => ({ url: d.url, title: d.title, art: d.art })) });
-  }
-  if (a === 'unlock') return act({ t: 'unsubmit' });
-  if (a === 'kick') return act({ t: 'kick', pid: b.dataset.pid });
-  if (a === 'start') return act({ t: 'start' });
-  if (a === 'vote') return act({ t: 'vote', target: b.dataset.pid });
-  if (a === 'reveal') return act({ t: 'reveal' });
-  if (a === 'next') return act({ t: 'next' });
-  if (a === 'again') return act({ t: 'again' });
-});
-document.addEventListener('change', e => {
-  if (e.target.id === 'per') act({ t: 'per', n: +e.target.value });
-  if (e.target.id === 'playon') act({ t: 'playon', v: e.target.value });
-});
-document.addEventListener('keydown', e => {
-  if (e.key !== 'Enter') return;
-  if (e.target.id === 'link') { e.preventDefault(); goInput(); }
-  if (e.target.id === 'code' || e.target.id === 'name') { const j = document.querySelector('[data-act="join"]'); if (e.target.id === 'code' && j) j.click(); }
-});
-document.addEventListener('paste', e => { if (e.target.id === 'link') setTimeout(() => { if (looksLikeLink(e.target.value)) addSong(); }, 0); });
-document.addEventListener('input', e => {
-  if (e.target.id !== 'link') return;
-  clearTimeout(searchT);
-  const v = e.target.value.trim();
-  if (looksLikeLink(v) || v.length < 2) { searchSeq++; results = []; $('#results').innerHTML = ''; return; }
-  searchT = setTimeout(() => searchSongs(v), 350);
-});
-
-/* ---------- song search (Apple's free search, no login) ---------- */
-let searchT, searchSeq = 0, results = [];
-const COUNTRY = (((navigator.language || '').split('-')[1]) || 'us').toLowerCase().replace(/[^a-z]/g, '').slice(0, 2) || 'us';
-const looksLikeLink = v => /https?:\/\/|spotify:/i.test(v);
-function goInput(){
-  const input = $('#link'); if (!input) return;
-  const v = input.value.trim(); if (!v) return;
-  if (looksLikeLink(v)) return addSong();
-  clearTimeout(searchT); searchSongs(v); input.blur();
-}
-async function searchSongs(q){
-  const seq = ++searchSeq, el = $('#results');
-  if (!el) return;
-  el.innerHTML = '<li class="mute">Searching…</li>';
-  try {
-    const d = await jsonp(`https://itunes.apple.com/search?term=${encodeURIComponent(q)}&entity=song&limit=8&country=${COUNTRY}`);
-    if (seq !== searchSeq || !$('#results')) return;
-    results = (d.results || []).filter(r => r.trackViewUrl && r.trackId);
-    $('#results').innerHTML = results.map((r, i) => `
-      <li class="res" data-act="pick" data-i="${i}">
-        ${artHtml({ art: r.artworkUrl100, kind: 'apple' })}
-        <span class="grow"><div class="ell" style="font-weight:600">${esc(r.trackName)}</div><div class="ell mute" style="font-size:13px">${esc(r.artistName)}</div></span>
-        <span class="plus">+</span></li>`).join('') || '<li class="mute">No songs found</li>';
-  } catch { if (seq === searchSeq && $('#results')) $('#results').innerHTML = '<li class="mute">Search failed. Try again</li>'; }
-}
-function pickResult(i){
-  const r = results[i]; if (!r) return;
-  const s = parseLink(r.trackViewUrl);
-  if (s.error) return toast("Can't use that one, try another");
-  if (pushDraft(s, r.trackName + ' · ' + r.artistName, r.artworkUrl100)){
-    $('#link').value = ''; results = []; searchSeq++; $('#results').innerHTML = '';
-  }
-}
-function pushDraft(s, title, art){
-  if (drafts.length >= view.songsPer) { toast(`You already have ${view.songsPer}`); return false; }
-  if (drafts.some(d => d.key === s.key)) { toast('Already added that one'); return false; }
-  const d = { kind: s.kind, key: s.key, url: s.url, title: title || '', art: art || '' };
-  drafts.push(d);
-  if (!title) d._p = fetchTitle(s).then(m => { d.title = m.title; d.art = m.art || ''; saveDrafts(); if (lastKey === 'lobby') updateLobby(); });
-  saveDrafts(); updateLobby();
-  return true;
-}
-const saveDrafts = () => store.set('drafts', drafts.map(({ _p, ...x }) => x));
-
-function addSong(){
-  const input = $('#link');
-  if (!input || !input.value.trim()) return;
-  const s = parseLink(input.value);
-  if (s.error) return toast(s.error);
-  if (pushDraft(s)) { input.value = ''; $('#results').innerHTML = ''; }
-}
-
-renderHome();
-</script>
-</body>
-</html>
+      if (!live() || !d) return;
+      if (d.t === 'state'){ clearTimeout(timer); view = d.s; render(); }
+      else if (d.t === 'err'){ joinSeq++; toast(d.m); leave(); }
+      else if (d.t === 'kicked'){ joinSeq++; toast('The host removed you from the ga
