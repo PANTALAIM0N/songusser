@@ -80,18 +80,27 @@
   details{margin-top:28px;color:var(--mute);font-size:14px;background:var(--card);border-radius:10px;padding:14px 18px}
   summary{cursor:pointer;color:var(--text);font-weight:700}
 </style>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
 </head>
 <body>
 <div id="banner"></div>
 <div id="player"></div>
 <main class="wrap" id="app"></main>
 <div id="toast"></div>
+<script>
+  /* show problems on screen instead of a blank page */
+  function showFatal(msg){
+    var a = document.getElementById('app');
+    if (a && !window.APP_OK) a.innerHTML = '<h2 style="margin-top:40px">Songusser didn\'t load</h2><p class="hint">' + msg + '</p><button class="primary" onclick="location.reload()">Reload</button>';
+  }
+  window.addEventListener('error', function(e){ if (e && e.message) showFatal('Error: ' + String(e.message).replace(/</g, '&lt;') + '<br>Try reloading. If this keeps happening, re-upload index.html.'); });
+  setTimeout(function(){ showFatal('The page didn\'t finish loading. Reload it. If it still happens, the uploaded index.html may be incomplete, so upload it again.'); }, 5000);
+</script>
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" async onerror="window.PEER_FAILED=true"></script>
 
 <script>
 /* ---------- basics ---------- */
 const PREFIX = 'songusser-v1-';
-const VERSION = '7';
+const VERSION = '8';
 const MAX_PLAYERS = 16;
 let hostReachable = false, hostStarted = false;
 const PEER_OPTS = { debug: 0, config: { iceServers: [
@@ -101,6 +110,11 @@ const PEER_OPTS = { debug: 0, config: { iceServers: [
 ] } };
 const JOIN_TRIES = 4, JOIN_WAIT = 12000;
 let joinSeq = 0;
+function peerReady(){
+  if (window.Peer) return true;
+  toast(window.PEER_FAILED ? "Couldn't load the connection part of the app. Check your internet and reload." : 'Still loading. Try again in a second.', 4000);
+  return false;
+}
 const PTS_CORRECT = 2;   // guesser gets this for a right guess
 const PTS_FOOLED = 1;    // song owner gets this per person fooled
 const $ = s => document.querySelector(s);
@@ -194,6 +208,7 @@ const artHtml = (s, cls = 'art') => safeArt(s.art) ? `<img class="${cls}" src="$
 const H = { players: new Map(), phase: 'lobby', songsPer: 5, playOn: 'host', queue: [], round: 0, votes: {}, reveal: null };
 
 function hostGame(){
+  if (!peerReady()) return;
   role = 'host';
   const L = 'ABCDEFGHJKMNPQRSTUVWXYZ';
   code = Array.from({ length: 4 }, () => L[Math.floor(Math.random() * L.length)]).join('');
@@ -331,6 +346,7 @@ function hBroadcast(){
 
 /* ---------- GUEST ---------- */
 function joinGame(c, attempt = 1){
+  if (!peerReady()) return;
   role = 'guest'; code = c;
   const my = ++joinSeq;
   const live = () => my === joinSeq;
@@ -342,21 +358,4 @@ function joinGame(c, attempt = 1){
   const retryOrFail = (why) => {
     if (!live() || view) return;
     clearTimeout(timer);
-    if (attempt < JOIN_TRIES) { setTimeout(() => { if (live()) joinGame(c, attempt + 1); }, 1500); return; }
-    joinSeq++;
-    const msg = why === 'nogame' ? `No game with code ${code}. Check the code, and make sure the host's game screen is open.`
-      : stage === 'server' ? "Couldn't reach the game server. Check your internet, or try mobile data."
-      : "Found the game but couldn't connect to the host's phone. Try switching to mobile data (or Wi-Fi) on either phone.";
-    leave(); toast(msg, 8000);
-  };
-  const timer = setTimeout(() => retryOrFail('timeout'), JOIN_WAIT);
-  peer.on('open', () => {
-    if (!live()) return;
-    stage = 'host';
-    conn = peer.connect(PREFIX + code, { reliable: true });
-    conn.on('open', () => { if (!live()) return; stage = 'joined'; banner(''); conn.send({ t: 'join', pid: me.pid, name: me.name }); });
-    conn.on('data', d => {
-      if (!live() || !d) return;
-      if (d.t === 'state'){ clearTimeout(timer); view = d.s; render(); }
-      else if (d.t === 'err'){ joinSeq++; toast(d.m); leave(); }
-      else if (d.t === 'kicked'){ joinSeq++; toast('The host removed you from the ga
+    if (attempt < JOIN_TRIES) { setTimeout(() => { if (live()) joinGame(c,
